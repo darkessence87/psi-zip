@@ -1,0 +1,2 @@
+# test data is compared byte by byte: no line ending conversion
+psi/tests/test_data/** -text
