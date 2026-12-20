@@ -304,3 +304,38 @@ TEST(DeflateTests, more_literals_and_matches_than_one_block_holds)
         EXPECT_TRUE(roundTrip(skewed, level) != 0) << "level " << level;
     }
 }
+
+TEST(DeflateTests, data_that_repeats_with_every_period_comes_back)
+{
+    // a match that reaches into itself is copied in growing pieces: every distance from 1 up and
+    // lengths on both sides of it
+    Random random(11);
+    for (size_t period = 1; period <= 70; ++period) {
+        Bytes pattern(period);
+        for (auto &byte : pattern) {
+            byte = static_cast<uint8_t>(random.next());
+        }
+        for (const size_t size : {period + 1, period + 3, 2 * period, 2 * period + 1, 3 * period + 2, size_t(259), size_t(1000), size_t(70000)}) {
+            Bytes data(size);
+            for (size_t i = 0; i < size; ++i) {
+                data[i] = pattern[i % period];
+            }
+            for (const int level : {1, 6, 9}) {
+                EXPECT_TRUE(roundTrip(data, level) != 0) << "period " << period << ", size " << size << ", level " << level;
+            }
+        }
+    }
+    // long equal runs between other data, where a look at the next position starts past the best match
+    Bytes mixed;
+    for (int part = 0; part < 300; ++part) {
+        const size_t run = 1 + random.below(600);
+        const auto value = static_cast<uint8_t>(random.next());
+        mixed.insert(mixed.end(), run, value);
+        for (size_t i = random.below(40); i > 0; --i) {
+            mixed.push_back(static_cast<uint8_t>(random.next()));
+        }
+    }
+    for (int level = 0; level <= 9; ++level) {
+        EXPECT_TRUE(roundTrip(mixed, level) != 0) << "level " << level;
+    }
+}

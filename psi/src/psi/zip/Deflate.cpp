@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 
 #include "DeflateTables.h"
@@ -17,22 +18,23 @@ using namespace detail;
 
 /// How hard the search for matches tries at each level.
 struct Effort {
-    int maxChain;   ///< earlier places with the same start that are looked at
-    int niceLength; ///< a match this long is taken without looking further
-    bool lazy;      ///< look at the next position too before taking a match
+    int maxChain;      ///< earlier places with the same start that are looked at
+    size_t niceLength; ///< a match this long is taken without looking further
+    size_t lazyBelow;  ///< after a match shorter than this the next position is looked at too; 0: never
+    size_t goodLength; ///< after a match this long the look at the next position is four times shorter
 };
 
 constexpr std::array<Effort, 10> EFFORT = {{
-    {0, 0, false},
-    {4, 8, false},
-    {6, 16, false},
-    {12, 32, false},
-    {16, 32, true},
-    {32, 64, true},
-    {128, 128, true},
-    {256, 258, true},
-    {1024, 258, true},
-    {4096, 258, true},
+    {0, 0, 0, 0},
+    {4, 8, 0, 0},
+    {6, 16, 0, 0},
+    {12, 32, 0, 0},
+    {16, 16, 4, 4},
+    {32, 32, 16, 8},
+    {128, 128, 16, 8},
+    {256, 128, 32, 8},
+    {1024, 258, 128, 32},
+    {4096, 258, 258, 32},
 }};
 
 constexpr size_t HASH_BITS = 15;
@@ -391,8 +393,9 @@ public:
 
     void run()
     {
+        const int maxChain = m_effort.maxChain;
         size_t at = 0;
-        Match match = lookAt(at);
+        Match match = lookAt(at, 0, maxChain);
         while (at < m_size) {
             if (m_tokens.size() >= BLOCK_TOKENS) {
                 writeBlock(at, false);
@@ -402,8 +405,9 @@ public:
                 ++at;
             } else {
                 size_t inserted = at + 1; // first position of the match not yet in the table
-                if (m_effort.lazy && match.length < static_cast<size_t>(m_effort.niceLength) && at + 1 < m_size) {
-                    const Match next = lookAt(at + 1);
+                if (match.length < m_effort.lazyBelow && at + 1 < m_size) {
+                    // only a longer match is of use here, and after a good one less work is put in
+                    const Match next = lookAt(at + 1, match.length, match.length >= m_effort.goodLength ? maxChain >> 2 : maxChain);
                     if (next.length > match.length) {
                         // the match that starts one byte later is longer: this byte goes as it is
                         addLiteral(m_data[at]);
@@ -419,7 +423,7 @@ public:
                 }
                 at += match.length;
             }
-            match = lookAt(at);
+            match = lookAt(at, 0, maxChain);
         }
         writeBlock(m_size, true);
     }
@@ -429,6 +433,28 @@ private:
         size_t length = 0;
         size_t distance = 0;
     };
+
+    /// How many bytes at @p a and @p b are the same, up to @p limit.
+    static size_t sameLength(const uint8_t *a, const uint8_t *b, size_t limit) noexcept
+    {
+        size_t length = 0;
+        if constexpr (std::endian::native == std::endian::little) {
+            while (length + 8 <= limit) {
+                uint64_t x;
+                uint64_t y;
+                std::memcpy(&x, a + length, 8);
+                std::memcpy(&y, b + length, 8);
+                if (x != y) {
+                    return length + static_cast<size_t>(std::countr_zero(x ^ y)) / 8u;
+                }
+                length += 8;
+            }
+        }
+        while (length < limit && a[length] == b[length]) {
+            ++length;
+        }
+        return length;
+    }
 
     size_t hashAt(size_t at) const noexcept
     {
@@ -443,14 +469,15 @@ private:
             return;
         }
         const size_t hash = hashAt(at);
-        const size_t before = m_head[hash]; // position + 1
-        const size_t distance = before == 0 ? 0 : at + 1 - before;
+        const uint32_t before = m_head[hash];
+        const uint32_t distance = before == 0 ? 0 : static_cast<uint32_t>(at + 1) - before;
         m_previous[at & WINDOW_MASK] = distance > MAX_DISTANCE ? uint16_t(0) : static_cast<uint16_t>(distance);
-        m_head[hash] = at + 1;
+        m_head[hash] = static_cast<uint32_t>(at + 1);
     }
 
-    /// The longest earlier copy of what starts at @p at; then remember @p at itself.
-    Match lookAt(size_t at) noexcept
+    /// The longest earlier copy of what starts at @p at, if it is longer than @p longerThan, looking
+    /// at no more than @p maxChain earlier places; then remember @p at itself.
+    Match lookAt(size_t at, size_t longerThan, int maxChain) noexcept
     {
         Match best;
         if (at + MIN_MATCH > m_size) {
@@ -460,37 +487,40 @@ private:
         const size_t limit = m_size - at < size_t(MAX_MATCH) ? m_size - at : size_t(MAX_MATCH);
         const uint8_t *here = m_data + at;
 
-        size_t candidate = m_head[hash]; // position + 1
-        size_t distance = candidate == 0 ? 0 : at + 1 - candidate;
-        for (int chain = m_effort.maxChain; chain > 0 && distance != 0 && distance <= MAX_DISTANCE; --chain) {
-            const uint8_t *there = here - distance;
-            if (there[best.length] == here[best.length] || best.length == 0) {
-                size_t length = 0;
-                while (length < limit && there[length] == here[length]) {
-                    ++length;
-                }
-                if (length > best.length) {
-                    best.length = length;
-                    best.distance = distance;
-                    if (length >= static_cast<size_t>(m_effort.niceLength) || length == limit) {
-                        break;
+        // The table keeps the low 32 bits of a position. In data of 4 GB and more a place may look
+        // nearer than it is; a match is always compared byte by byte, so the result stays right.
+        const uint32_t head = m_head[hash]; // position + 1
+        size_t distance = head == 0 ? 0 : static_cast<uint32_t>(at + 1) - head;
+        const size_t back = distance > MAX_DISTANCE ? 0 : distance;
+        if (longerThan < limit) {
+            size_t bestLength = longerThan;
+            for (int chain = maxChain; chain > 0 && distance != 0 && distance <= MAX_DISTANCE; --chain) {
+                const uint8_t *there = here - distance;
+                // a longer match has the same byte where the best one so far ends
+                if (there[bestLength] == here[bestLength] && there[0] == here[0]) {
+                    const size_t length = sameLength(there, here, limit);
+                    if (length > bestLength) {
+                        bestLength = length;
+                        best.length = length;
+                        best.distance = distance;
+                        if (length >= m_effort.niceLength || length == limit) {
+                            break;
+                        }
                     }
                 }
+                const size_t step = m_previous[(at - distance) & WINDOW_MASK];
+                if (step == 0) {
+                    break;
+                }
+                distance += step;
             }
-            const size_t step = m_previous[(at - distance) & WINDOW_MASK];
-            if (step == 0) {
-                break;
+            if (best.length < MIN_MATCH || (best.length == MIN_MATCH && best.distance > FAR_FOR_SHORTEST_MATCH)) {
+                best = Match {};
             }
-            distance += step;
-        }
-        if (best.length < MIN_MATCH || (best.length == MIN_MATCH && best.distance > FAR_FOR_SHORTEST_MATCH)) {
-            best = Match {};
         }
 
-        const size_t before = m_head[hash];
-        const size_t back = before == 0 ? 0 : at + 1 - before;
-        m_previous[at & WINDOW_MASK] = back > MAX_DISTANCE ? uint16_t(0) : static_cast<uint16_t>(back);
-        m_head[hash] = at + 1;
+        m_previous[at & WINDOW_MASK] = static_cast<uint16_t>(back);
+        m_head[hash] = static_cast<uint32_t>(at + 1);
         return best;
     }
 
@@ -607,7 +637,7 @@ private:
     size_t m_size;
     Effort m_effort;
     BitWriter m_out;
-    std::vector<size_t> m_head;       ///< hash of three bytes -> last position with them, plus 1
+    std::vector<uint32_t> m_head;     ///< hash of three bytes -> last position with them, plus 1 (low 32 bits)
     std::vector<uint16_t> m_previous; ///< position in the window -> how far back the one before it is
     std::vector<uint32_t> m_tokens;
     std::array<uint32_t, LITERALS> m_literalFrequency {};

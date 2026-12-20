@@ -252,9 +252,15 @@ public:
         const uint8_t *from = to - distance;
         if (distance >= length) {
             std::memcpy(to, from, length);
+        } else if (distance == 1) {
+            std::memset(to, from[0], length);
         } else {
-            for (size_t i = 0; i < length; ++i) {
-                to[i] = from[i];
+            // the bytes repeat every `distance`: lay the first run, then double what is there
+            std::memcpy(to, from, distance);
+            for (size_t done = distance; done < length;) {
+                const size_t part = done < length - done ? done : length - done;
+                std::memcpy(to + done, to, part);
+                done += part;
             }
         }
         m_size += length;
